@@ -12,7 +12,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
 # Hozircha Telegram havolasi; keyin Mini App URL ga almashtirasiz
 TELEGRAM_LINK = os.getenv("TELEGRAM_LINK", "https://t.me/Slayd_promax_bot")
 
