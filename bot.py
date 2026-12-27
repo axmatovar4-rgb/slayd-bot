@@ -51,7 +51,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
-# --- Bazani tayyorlash (foydalanuvchi balans va kutilayotgan to'lovlar) ---
+# --- Bazani tayyorlash ---
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -61,29 +61,39 @@ def init_db():
             user_id INTEGER PRIMARY KEY,
             slides_balance INTEGER NOT NULL DEFAULT 0,
             pending_slides INTEGER NOT NULL DEFAULT 0,
-            waiting_receipt INTEGER NOT NULL DEFAULT 0
+            waiting_receipt INTEGER NOT NULL DEFAULT 0,
+            pending_source_name TEXT,
+            pending_content TEXT
         )
         """
     )
+    # Eski jadval bo'lsa, yangi ustunlarni xavfsiz qo'shish
+    cur.execute("PRAGMA table_info(users)")
+    cols = {row[1] for row in cur.fetchall()}
+    if "pending_source_name" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN pending_source_name TEXT")
+    if "pending_content" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN pending_content TEXT")
     conn.commit()
     conn.close()
 
 
-def get_user(user_id: int) -> tuple[int, int, int]:
+def get_user(user_id: int) -> tuple[int, int, int, str | None, str | None]:
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute(
-        "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
-        (user_id,),
-    )
+    cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
     conn.commit()
     cur.execute(
-        "SELECT slides_balance, pending_slides, waiting_receipt FROM users WHERE user_id = ?",
+        """
+        SELECT slides_balance, pending_slides, waiting_receipt,
+               pending_source_name, pending_content
+        FROM users WHERE user_id = ?
+        """,
         (user_id,),
     )
     row = cur.fetchone()
     conn.close()
-    return row if row else (0, 0, 0)
+    return row if row else (0, 0, 0, None, None)
 
 
 def set_waiting_receipt(user_id: int, pending_slides: int, waiting: int):
@@ -92,6 +102,17 @@ def set_waiting_receipt(user_id: int, pending_slides: int, waiting: int):
     cur.execute(
         "UPDATE users SET pending_slides = ?, waiting_receipt = ? WHERE user_id = ?",
         (pending_slides, waiting, user_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def set_pending_job(user_id: int, source_name: str | None, content: str | None):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET pending_source_name = ?, pending_content = ? WHERE user_id = ?",
+        (source_name, content, user_id),
     )
     conn.commit()
     conn.close()
@@ -162,15 +183,27 @@ def admin_approve_keyboard(user_id: int, slides_count: int) -> InlineKeyboardMar
     )
 
 
-async def ensure_has_balance(message: types.Message) -> bool:
-    balance, _, _ = get_user(message.from_user.id)
+def format_user_link(user: types.User) -> str:
+    if user.username:
+        return f'<a href="https://t.me/{user.username}">@{user.username}</a>'
+    return f'<a href="tg://user?id={user.id}">Profilni ochish</a>'
+
+
+def save_pending_and_prompt_pay(message: types.Message, source_name: str, content: str):
+    set_pending_job(message.from_user.id, source_name, content[:18000])
+
+
+async def ensure_has_balance(message: types.Message, source_name: str = "matn.txt", content: str = "") -> bool:
+    balance, _, _, _, _ = get_user(message.from_user.id)
     if balance <= 0:
+        if content:
+            save_pending_and_prompt_pay(message, source_name, content)
         await message.answer(
             f"Taqdimot yasash uchun avval to‘lov qiling.\n"
             f"Narx: <b>1 bet = {PRICE_PER_SLIDE:,} so‘m</b>.\n"
             f"Karta: <code>{CARD_NUMBER}</code>\n\n"
             f"Quyidan paketni tanlang, pul o‘tkazing va to‘lov skrinshotini yuboring. "
-            f"To‘lov tasdiqlangach slayd yasash boshlanadi:",
+            f"Admin tasdiqlagach, taqdimotingiz avtomatik tayyorlanadi:",
             parse_mode="HTML",
             reply_markup=pay_keyboard(),
         )
@@ -356,11 +389,20 @@ def _build_styled_pptx(source_name: str, slides_data: list[dict]) -> bytes:
     return out_buf.read()
 
 
-async def generate_and_send_pptx(message: types.Message, source_name: str, content: str):
-    user_id = message.from_user.id
-    balance, _, _ = get_user(user_id)
+async def generate_and_send_pptx_for_user(
+    user_id: int,
+    source_name: str,
+    content: str,
+    user_obj: types.User | None = None,
+):
+    balance, _, _, _, _ = get_user(user_id)
     if balance <= 0:
-        await ensure_has_balance(message)
+        await bot.send_message(
+            user_id,
+            f"Balansingizda betlar yo‘q. Paket tanlang:\nKarta: <code>{CARD_NUMBER}</code>",
+            parse_mode="HTML",
+            reply_markup=pay_keyboard(),
+        )
         return
 
     max_slides = min(balance, 20)
@@ -393,22 +435,24 @@ Matn:
     except Exception as e:
         err_msg = str(e).lower()
         if "503" in err_msg or "unavailable" in err_msg or "429" in err_msg:
-            await message.answer(
+            await bot.send_message(
+                user_id,
                 "Gemini modeli hozir vaqtincha band (503). Matn asosida "
-                "tayyor dizayndagi taqdimot yuboryapman."
+                "tayyor dizayndagi taqdimot yuboryapman.",
             )
         slides_data = _fallback_slides_from_text(source_name, trimmed, max_slides=max_slides)
 
     used_slides = len(slides_data)
     if not deduct_slides_balance(user_id, used_slides):
-        await ensure_has_balance(message)
+        await bot.send_message(user_id, "Balans yetarli emas.", reply_markup=pay_keyboard())
         return
 
     pptx_bytes = _build_styled_pptx(source_name, slides_data)
     out_filename = f"{Path(source_name).stem or 'taqdimot'}.pptx"
-    new_balance, _, _ = get_user(user_id)
+    new_balance, _, _, _, _ = get_user(user_id)
 
-    await message.answer_document(
+    await bot.send_document(
+        user_id,
         BufferedInputFile(pptx_bytes, filename=out_filename),
         caption=(
             f"Tayyor! «{source_name}» asosida {used_slides} betli taqdimot yaratildi.\n"
@@ -417,16 +461,33 @@ Matn:
         ),
     )
 
+    try:
+        if user_obj:
+            user_info = f"{user_obj.full_name} ({format_user_link(user_obj)})"
+        else:
+            user_info = f'<a href="tg://user?id={user_id}">Profil</a>'
+        await bot.send_message(
+            ADMIN_ID,
+            f"📊 Taqdimot tayyorlandi!\n"
+            f"Foydalanuvchi: {user_info} | ID: <code>{user_id}</code>\n"
+            f"Fayl: <code>{source_name}</code>\n"
+            f"Yechib olindi: <b>{used_slides} bet</b> ({used_slides * PRICE_PER_SLIDE:,} so‘m)\n"
+            f"Qolgan balans: <b>{new_balance} bet</b>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
 
 # --- Komandalar va to'lov oqimi ---
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    balance, _, _ = get_user(message.from_user.id)
+    balance, _, _, _, _ = get_user(message.from_user.id)
     try:
-        username = f"@{message.from_user.username}" if message.from_user.username else "yo‘q"
+        user_link = format_user_link(message.from_user)
         await bot.send_message(
             ADMIN_ID,
-            f"👤 Yangi /start: {message.from_user.full_name} ({username}) | ID: <code>{message.from_user.id}</code>",
+            f"👤 Yangi /start: {message.from_user.full_name} | {user_link} | ID: <code>{message.from_user.id}</code>",
             parse_mode="HTML",
         )
     except Exception:
@@ -472,20 +533,40 @@ async def cb_approve(callback: types.CallbackQuery):
 
     add_slides_balance(target_user_id, slides_count)
     set_waiting_receipt(target_user_id, 0, 0)
-    new_balance, _, _ = get_user(target_user_id)
+    new_balance, _, _, pending_source, pending_content = get_user(target_user_id)
 
-    await callback.message.edit_caption(
-        caption=(callback.message.caption or "")
-        + f"\n\n✅ TASDIQLANDI: +{slides_count} bet (balans: {new_balance})"
-    )
+    try:
+        await callback.message.edit_caption(
+            caption=(callback.message.caption or "")
+            + f"\n\n✅ TASDIQLANDI: +{slides_count} bet (balans: {new_balance})"
+        )
+    except Exception:
+        pass
+
     await bot.send_message(
         target_user_id,
         f"✅ To‘lovingiz tasdiqlandi! Balansingizga <b>+{slides_count} bet</b> qo‘shildi.\n"
-        f"Jami balans: <b>{new_balance} bet</b>.\n"
-        f"Endi fayl, rasm yoki matn yuborishingiz mumkin.",
+        f"Jami balans: <b>{new_balance} bet</b>.",
         parse_mode="HTML",
     )
     await callback.answer("Tasdiqlandi.")
+
+    if pending_content:
+        set_pending_job(target_user_id, None, None)
+        await bot.send_message(
+            target_user_id,
+            f"Slayd tayyorlashni boshlayman («{pending_source or 'matn.txt'}»)...",
+        )
+        await generate_and_send_pptx_for_user(
+            user_id=target_user_id,
+            source_name=pending_source or "matn.txt",
+            content=pending_content,
+        )
+    else:
+        await bot.send_message(
+            target_user_id,
+            "Endi slayd yasash uchun mavzu, matn, rasm yoki fayl yuboring.",
+        )
 
 
 @dp.callback_query(F.data.startswith("reject:"))
@@ -499,9 +580,13 @@ async def cb_reject(callback: types.CallbackQuery):
     slides_count = int(count_str)
 
     set_waiting_receipt(target_user_id, 0, 0)
-    await callback.message.edit_caption(
-        caption=(callback.message.caption or "") + "\n\n❌ RAD ETILDI"
-    )
+    try:
+        await callback.message.edit_caption(
+            caption=(callback.message.caption or "") + "\n\n❌ RAD ETILDI"
+        )
+    except Exception:
+        pass
+
     await bot.send_message(
         target_user_id,
         f"❌ To‘lov skrinshoti ({slides_count} bet uchun) tasdiqlanmadi. "
@@ -514,30 +599,37 @@ async def cb_reject(callback: types.CallbackQuery):
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
-    balance, pending_slides, waiting_receipt = get_user(user_id)
+    balance, pending_slides, waiting_receipt, _, _ = get_user(user_id)
 
     if waiting_receipt == 1 and pending_slides > 0:
         photo = message.photo[-1]
         amount = pending_slides * PRICE_PER_SLIDE
-        username = f"@{message.from_user.username}" if message.from_user.username else "yo‘q"
-        await bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=photo.file_id,
-            caption=(
-                f"💳 Yangi to‘lov skrinshoti!\n"
-                f"Foydalanuvchi: {message.from_user.full_name} ({username})\n"
-                f"ID: <code>{user_id}</code>\n"
-                f"Paket: <b>{pending_slides} bet</b> ({amount:,} so‘m)"
-            ),
-            parse_mode="HTML",
-            reply_markup=admin_approve_keyboard(user_id, pending_slides),
-        )
-        await message.answer(
-            "Skrinshot adminga yuborildi. To‘lov tasdiqlangach balansingiz yangilanadi."
-        )
-        return
+        user_link = format_user_link(message.from_user)
 
-    if not await ensure_has_balance(message):
+        await message.answer(
+            "To‘lov skrinshoti qabul qilindi. Admin to‘lovingizni tasdiqlagach, "
+            "sizga xabar beramiz va slayd tayyorlashni boshlaymiz."
+        )
+
+        try:
+            await bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=photo.file_id,
+                caption=(
+                    f"💳 Yangi to‘lov skrinshoti!\n"
+                    f"Foydalanuvchi: {message.from_user.full_name} ({user_link})\n"
+                    f"ID: <code>{user_id}</code>\n"
+                    f"Paket: <b>{pending_slides} bet</b> ({amount:,} so‘m)"
+                ),
+                parse_mode="HTML",
+                reply_markup=admin_approve_keyboard(user_id, pending_slides),
+            )
+        except Exception as e:
+            print("ADMIN SEND PHOTO ERROR:", repr(e), flush=True)
+            await message.answer(
+                "Skrinshotni adminga yuborishda vaqtincha xatolik bo‘ldi. "
+                "Iltimos, birozdan so‘ng qayta yuboring."
+            )
         return
 
     photo = message.photo[-1]
@@ -545,29 +637,30 @@ async def handle_photo(message: types.Message):
     await bot.download(photo, destination=buf)
     data = buf.getvalue()
 
+    text = await gemini_extract_from_image(data, "image/jpeg")
+    if not await ensure_has_balance(message, source_name="rasm.jpg", content=text):
+        return
+
     await message.answer(
-        "Rasm qabul qilindi, matnini o‘qib taqdimot tayyorlayapman...\n"
+        "Rasm qabul qilindi, taqdimot tayyorlashni boshladim...\n"
         "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
     )
-    text = await gemini_extract_from_image(data, "image/jpeg")
-    await generate_and_send_pptx(message, source_name="rasm.jpg", content=text)
+    await generate_and_send_pptx_for_user(
+        user_id=user_id,
+        source_name="rasm.jpg",
+        content=text,
+        user_obj=message.from_user,
+    )
 
 
 @dp.message(F.document)
 async def handle_document(message: types.Message):
-    if not await ensure_has_balance(message):
-        return
-
     doc = message.document
     buf = io.BytesIO()
     await bot.download(doc, destination=buf)
     data = buf.getvalue()
     name = doc.file_name or "fayl"
 
-    await message.answer(
-        "Fayl qabul qilindi, taqdimot tayyorlayapman...\n"
-        "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
-    )
     ext = Path(name).suffix.lower()
     if ext in {".png", ".jpg", ".jpeg", ".webp"}:
         mime = doc.mime_type or "image/jpeg"
@@ -575,14 +668,23 @@ async def handle_document(message: types.Message):
     else:
         text = extract_text_from_bytes(name, data)
 
-    await generate_and_send_pptx(message, source_name=name, content=text)
+    if not await ensure_has_balance(message, source_name=name, content=text):
+        return
+
+    await message.answer(
+        "Fayl qabul qilindi, taqdimot tayyorlashni boshladim...\n"
+        "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
+    )
+    await generate_and_send_pptx_for_user(
+        user_id=message.from_user.id,
+        source_name=name,
+        content=text,
+        user_obj=message.from_user,
+    )
 
 
 @dp.message(F.video | F.audio | F.voice | F.video_note | F.animation)
 async def handle_media(message: types.Message):
-    if not await ensure_has_balance(message):
-        return
-
     media = (
         message.video
         or message.audio
@@ -593,25 +695,39 @@ async def handle_media(message: types.Message):
     name = getattr(media, "file_name", None) or f"{message.content_type}.bin"
     size = getattr(media, "file_size", 0) or 0
     info = f"Fayl turi: {message.content_type}\nNomi: {name}\nHajmi: {size} bayt"
+
+    if not await ensure_has_balance(message, source_name=name, content=info):
+        return
+
     await message.answer(
-        "Media qabul qilindi, taqdimot tayyorlayapman...\n"
+        "Media qabul qilindi, taqdimot tayyorlashni boshladim...\n"
         "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
     )
-    await generate_and_send_pptx(message, source_name=name, content=info)
+    await generate_and_send_pptx_for_user(
+        user_id=message.from_user.id,
+        source_name=name,
+        content=info,
+        user_obj=message.from_user,
+    )
 
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
-    if not await ensure_has_balance(message):
+    if not await ensure_has_balance(message, source_name="matn.txt", content=message.text):
         return
 
     print("TEXT RECEIVED:", message.text, flush=True)
     await message.answer(
-        "Matn qabul qilindi, taqdimot tayyorlayapman...\n"
+        "Matn qabul qilindi, taqdimot tayyorlashni boshladim...\n"
         "Jarayon hajm va server yuklamasiga qarab 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
     )
     try:
-        await generate_and_send_pptx(message, source_name="matn.txt", content=message.text)
+        await generate_and_send_pptx_for_user(
+            user_id=message.from_user.id,
+            source_name="matn.txt",
+            content=message.text,
+            user_obj=message.from_user,
+        )
     except Exception as e:
         print("PPTX ERROR:", repr(e), flush=True)
         await message.answer(f"Xatolik: {e}")
