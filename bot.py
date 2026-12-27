@@ -26,7 +26,18 @@ from pypdf import PdfReader
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+
+DEFAULT_ADMIN_ID = 1168440752  # @AsadovaMalika
+_raw_admin = (
+    os.environ.get("BOT_ADMIN_ID")
+    or os.environ.get("ADMIN_ID")
+    or str(DEFAULT_ADMIN_ID)
+).strip()
+try:
+    ADMIN_ID = int(_raw_admin)
+except ValueError:
+    ADMIN_ID = DEFAULT_ADMIN_ID
+
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "8600 0000 0000 0000")
 MODEL_NAME = "gemini-helium"
 
@@ -67,7 +78,6 @@ def init_db():
         )
         """
     )
-    # Eski jadval bo'lsa, yangi ustunlarni xavfsiz qo'shish
     cur.execute("PRAGMA table_info(users)")
     cols = {row[1] for row in cur.fetchall()}
     if "pending_source_name" not in cols:
@@ -186,14 +196,16 @@ def admin_approve_keyboard(user_id: int, slides_count: int) -> InlineKeyboardMar
 def format_user_link(user: types.User) -> str:
     if user.username:
         return f'<a href="https://t.me/{user.username}">@{user.username}</a>'
-    return f'<a href="tg://user?id={user.id}">Profilni ochish</a>'
+    return f"ID: <code>{user.id}</code>"
 
 
 def save_pending_and_prompt_pay(message: types.Message, source_name: str, content: str):
     set_pending_job(message.from_user.id, source_name, content[:18000])
 
 
-async def ensure_has_balance(message: types.Message, source_name: str = "matn.txt", content: str = "") -> bool:
+async def ensure_has_balance(
+    message: types.Message, source_name: str = "matn.txt", content: str = ""
+) -> bool:
     balance, _, _, _, _ = get_user(message.from_user.id)
     if balance <= 0:
         if content:
@@ -462,10 +474,7 @@ Matn:
     )
 
     try:
-        if user_obj:
-            user_info = f"{user_obj.full_name} ({format_user_link(user_obj)})"
-        else:
-            user_info = f'<a href="tg://user?id={user_id}">Profil</a>'
+        user_info = f"{user_obj.full_name} ({format_user_link(user_obj)})" if user_obj else f"ID: <code>{user_id}</code>"
         await bot.send_message(
             ADMIN_ID,
             f"📊 Taqdimot tayyorlandi!\n"
@@ -475,8 +484,8 @@ Matn:
             f"Qolgan balans: <b>{new_balance} bet</b>",
             parse_mode="HTML",
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print("ADMIN REPORT ERROR:", repr(e), flush=True)
 
 
 # --- Komandalar va to'lov oqimi ---
@@ -490,8 +499,8 @@ async def cmd_start(message: types.Message):
             f"👤 Yangi /start: {message.from_user.full_name} | {user_link} | ID: <code>{message.from_user.id}</code>",
             parse_mode="HTML",
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print("ADMIN START REPORT ERROR:", repr(e), flush=True)
 
     await message.answer(
         f"Assalomu alaykum!\n"
@@ -599,7 +608,7 @@ async def cb_reject(callback: types.CallbackQuery):
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
     user_id = message.from_user.id
-    balance, pending_slides, waiting_receipt, _, _ = get_user(user_id)
+    _, pending_slides, waiting_receipt, _, _ = get_user(user_id)
 
     if waiting_receipt == 1 and pending_slides > 0:
         photo = message.photo[-1]
