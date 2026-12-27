@@ -4,17 +4,20 @@ import io
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
 from aiogram.types import BufferedInputFile
+import docx
 from flask import Flask
 from google import genai
 from openpyxl import load_workbook
 from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.util import Inches, Pt
 from pypdf import PdfReader
-import docx
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -36,11 +39,6 @@ def health():
 def run_flask():
     port = int(os.environ.get("PORT", "10000"))
     app.run(host="0.0.0.0", port=port, use_reloader=False)
-
-
-import time
-from pptx.dml.color import RGBColor
-from pptx.util import Inches, Pt
 
 
 def _call_gemini_with_retry(input_payload, retries: int = 3) -> str:
@@ -84,6 +82,39 @@ async def gemini_extract_from_image(data: bytes, mime_type: str) -> str:
         return _call_gemini_with_retry(payload)
 
     return await asyncio.to_thread(_call)
+
+
+def extract_text_from_bytes(filename: str, data: bytes) -> str:
+    ext = Path(filename).suffix.lower()
+
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(data))
+        pages = [(p.extract_text() or "").strip() for p in reader.pages]
+        text = "\n\n".join(p for p in pages if p)
+        return text or f"PDF fayl: {filename} (matn ajratib bo'lmadi)."
+
+    if ext == ".docx":
+        doc = docx.Document(io.BytesIO(data))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        text = "\n".join(parts)
+        return text or f"DOCX fayl: {filename} (matn topilmadi)."
+
+    if ext in {".xlsx", ".xls"}:
+        wb = load_workbook(io.BytesIO(data), data_only=True)
+        lines = []
+        for sheet in wb.worksheets[:3]:
+            lines.append(f"Varaq: {sheet.title}")
+            for row in sheet.iter_rows(values_only=True, max_row=40):
+                row_vals = [str(v) for v in row if v is not None and str(v).strip()]
+                if row_vals:
+                    lines.append(" | ".join(row_vals))
+        text = "\n".join(lines)
+        return text or f"Excel fayl: {filename}"
+
+    if ext in {".txt", ".md", ".csv", ".json"}:
+        return data.decode("utf-8", errors="ignore").strip()
+
+    return f"Fayl nomi: {filename}\nHajmi: {len(data)} bayt"
 
 
 def _fallback_slides_from_text(source_name: str, content: str) -> list[dict]:
@@ -236,74 +267,6 @@ Matn:
     )
 
 
-async def generate_and_send_pptx(message: types.Message, source_name: str, content: str):
-    trimmed = content[:18000]
-    prompt = f"""
-Quyidagi ma'lumotlar asosida o'zbek tilida 5-8 ta slayddan iborat chiroyli va qisqa PowerPoint taqdimoti rejasini tuzing.
-Javobni FAQAT quyidagi JSON formatida qaytaring, boshqa hech qanday matn yoki ``` belgilarini yozmang:
-[
-  {{"title": "Slayd sarlavhasi", "bullets": ["1-punkt", "2-punkt", "3-punkt"]}}
-]
-
-Manba: {source_name}
-Matn:
-{trimmed}
-"""
-
-    def _call_gemini():
-        interaction = client.interactions.create(
-            model=MODEL_NAME,
-            input=prompt,
-        )
-        return interaction.output_text or "[]"
-
-    try:
-        raw_text = await asyncio.to_thread(_call_gemini)
-        clean_json = (
-            raw_text.strip()
-            .removeprefix("```json")
-            .removeprefix("```")
-            .removesuffix("```")
-            .strip()
-        )
-        slides_data = json.loads(clean_json)
-        if not isinstance(slides_data, list) or not slides_data:
-            raise ValueError("Empty slides")
-    except Exception as e:
-        slides_data = [
-            {
-                "title": Path(source_name).stem or "Taqdimot",
-                "bullets": [
-                    f"Eslatma: {e}",
-                    trimmed[:500] + ("..." if len(trimmed) > 500 else ""),
-                ],
-            }
-        ]
-
-    prs = Presentation()
-    for item in slides_data:
-        slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = str(item.get("title", "Sarlavha"))[:120]
-        body = slide.placeholders[1].text_frame
-        bullets = item.get("bullets") or []
-        if bullets:
-            body.text = str(bullets[0])[:400]
-            for b in bullets[1:]:
-                p = body.add_paragraph()
-                p.text = str(b)[:400]
-                p.level = 0
-
-    out_buf = io.BytesIO()
-    prs.save(out_buf)
-    out_buf.seek(0)
-
-    out_filename = f"{Path(source_name).stem or 'taqdimot'}.pptx"
-    await message.answer_document(
-        BufferedInputFile(out_buf.read(), filename=out_filename),
-        caption=f"Tayyor! «{source_name}» asosida taqdimot yaratildi.",
-    )
-
-
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
@@ -368,6 +331,8 @@ async def handle_text(message: types.Message):
     except Exception as e:
         print("PPTX ERROR:", repr(e), flush=True)
         await message.answer(f"Xatolik: {e}")
+
+
 async def main():
     threading.Thread(target=run_flask, daemon=True).start()
     await dp.start_polling(bot)
