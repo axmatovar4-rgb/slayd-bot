@@ -1,161 +1,103 @@
-import asyncio
 import io
-import logging
 import os
-import tempfile
-from threading import Thread
-
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import Command
-from aiogram.types import BufferedInputFile
-from flask import Flask
-from google import genai
-from pptx import Presentation
-from pptx.util import Inches, Pt
+from pathlib import Path
+from aiogram import F, types
 from pypdf import PdfReader
+from docx import Document
+from openpyxl import load_workbook
 
-# 1. Render / UptimeRobot uchun kichik veb-server
-app = Flask(__name__)
 
-@app.route("/")
-def home():
-    return "Slayd bot 24/7 ishlayapti!"
+def extract_text_from_bytes(filename: str, data: bytes) -> str:
+    ext = Path(filename or "").suffix.lower()
 
-def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    # 1. PDF
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(data))
+        parts = []
+        for i, page in enumerate(reader.pages, start=1):
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                parts.append(f"--- Bet {i} ---\n{txt}")
+        return "\n\n".join(parts)
 
-# 2. Kalitlar
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+    # 2. Word (.docx)
+    if ext == ".docx":
+        doc = Document(io.BytesIO(data))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                row_text = " | ".join(cell.text.strip() for cell in row.cells)
+                if row_text.strip(" |"):
+                    parts.append(row_text)
+        return "\n".join(parts)
 
-if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
-    raise RuntimeError("TELEGRAM_TOKEN va GEMINI_API_KEY muhit o'zgaruvchilarini kiriting!")
+    # 3. Excel (.xlsx)
+    if ext == ".xlsx":
+        wb = load_workbook(io.BytesIO(data), data_only=True)
+        parts = []
+        for sheet in wb.sheetnames:
+            ws = wb[sheet]
+            parts.append(f"--- Varaq: {sheet} ---")
+            for row in ws.iter_rows(values_only=True):
+                vals = [str(v) for v in row if v is not None]
+                if vals:
+                    parts.append(" | ".join(vals))
+        return "\n".join(parts)
 
-bot = Bot(token=TELEGRAM_TOKEN)
-dp = Dispatcher()
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+    # 4. Oddiy matnli fayllar va boshqa ko'plab kengaytmalar
+    text_exts = {
+        ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm",
+        ".py", ".js", ".ts", ".css", ".yaml", ".yml", ".ini", ".cfg", ".log"
+    }
+    if ext in text_exts or ext == "":
+        for enc in ("utf-8", "utf-16", "cp1251", "latin-1"):
+            try:
+                return data.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return data.decode("utf-8", errors="ignore")
 
-def extract_pdf_text(file_bytes: bytes) -> str:
-    reader = PdfReader(io.BytesIO(file_bytes))
-    parts = []
-    for page in reader.pages:
-        txt = page.extract_text()
-        if txt:
-            parts.append(txt)
-    return "\n".join(parts).strip()
+    # 5. Boshqa har qanday fayl (masalan .pptx, .rtf, .zip, noma'lum format)
+    # Avval matn bo'lsa o'qib ko'ramiz, juda ko'p "axlat" bo'lsa qisqartiramiz
+    decoded = data.decode("utf-8", errors="ignore")
+    printable_ratio = sum(ch.isprintable() or ch in "\r\n\t" for ch in decoded) / max(len(decoded), 1)
+    if printable_ratio > 0.75 and decoded.strip():
+        return decoded
 
-def generate_slides_json(source_text: str) -> list[dict]:
-    prompt = (
-        "Quyidagi matn asosida 6-8 ta taqdimot slaydi tayyorla. "
-        "Faqat JSON massiv qaytar: "
-        '[{"title": "Slayd sarlavhasi", "bullets": ["qisqa tezis 1", "qisqa tezis 2"]}]. '
-        "Matn o'zbek tilida bo'lsa, slaydlar ham o'zbek tilida bo'lsin.\n\n"
-        f"MATN:\n{source_text[:15000]}"
-    )
-    response = ai_client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    import json
-    data = json.loads(response.text)
-    if not isinstance(data, list) or not data:
-        raise ValueError("Slayd tuzilmasi bo'sh qaytdi.")
-    return data
+    return f"Fayl nomi: {filename}\nHajmi: {len(data)} bayt\nFormat: {ext or 'noma’lum'}"
 
-def build_pptx(slides_data: list[dict]) -> bytes:
-    prs = Presentation()
-    blank_layout = prs.slide_layouts[6]
-
-    for item in slides_data:
-        slide = prs.slides.add_slide(blank_layout)
-        title_box = slide.shapes.add_textbox(Inches(0.7), Inches(0.5), Inches(12.0), Inches(1.0))
-        tf_title = title_box.text_frame
-        tf_title.word_wrap = True
-        p_title = tf_title.paragraphs[0]
-        p_title.text = str(item.get("title", "Slayd"))
-        p_title.font.size = Pt(30)
-        p_title.font.bold = True
-
-        body_box = slide.shapes.add_textbox(Inches(0.9), Inches(1.7), Inches(11.5), Inches(4.8))
-        tf_body = body_box.text_frame
-        tf_body.word_wrap = True
-        bullets = item.get("bullets", [])
-        for idx, bullet in enumerate(bullets):
-            p = tf_body.paragraphs[0] if idx == 0 else tf_body.add_paragraph()
-            p.text = f"• {bullet}"
-            p.font.size = Pt(20)
-            p.space_after = Pt(12)
-
-    out = io.BytesIO()
-    prs.save(out)
-    return out.getvalue()
-
-@dp.message(Command("start"))
-async def start_handler(message: types.Message):
-    await message.answer(
-        "Assalomu alaykum! Menga matn, .txt yoki .pdf fayl yuboring — "
-        "men undan tayyor PowerPoint (.pptx) slayd yasab beraman."
-    )
 
 @dp.message(F.document)
-async def doc_handler(message: types.Message):
+async def handle_document(message: types.Message):
     doc = message.document
-    name = (doc.file_name or "").lower()
-    if not (name.endswith(".pdf") or name.endswith(".txt")):
-        await message.answer("Hozircha faqat .pdf va .txt fayllarni qo'llab-quvvatlayman.")
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await message.answer("Fayl 20 MB dan katta ekan. Kichikroq fayl yuboring.")
         return
 
-    status = await message.answer("Fayl o'qilyapti va slayd tayyorlanyapti...")
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp_path = tmp.name
+    await message.answer(f"«{doc.file_name}» qabul qilindi, tahlil qilyapman...")
 
-    try:
-        await bot.download(doc, destination=tmp_path)
-        with open(tmp_path, "rb") as f:
-            raw = f.read()
+    buf = io.BytesIO()
+    await bot.download(doc, destination=buf)
+    data = buf.getvalue()
 
-        if name.endswith(".pdf"):
-            text = extract_pdf_text(raw)
-        else:
-            text = raw.decode("utf-8", errors="ignore").strip()
+    ext = Path(doc.file_name or "").suffix.lower()
 
-        if not text:
-            await status.edit_text("Fayldan matn ajratib bo'lmadi.")
-            return
+    # Agar rasm fayli hujjat (document) ko'rinishida yuborilgan bo'lsa
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        # Bu yerda Gemini'ga rasm + prompt yuborib slayd matnini oling
+        extracted_text = await gemini_extract_from_image(data, doc.mime_type or "image/jpeg")
+    else:
+        extracted_text = extract_text_from_bytes(doc.file_name or "fayl", data)
+        # Skanerlangan PDF bo'lsa (matn bo'sh chiqsa)
+        if ext == ".pdf" and len(extracted_text.strip()) < 30:
+            extracted_text = (
+                f"PDF fayl («{doc.file_name}») skanerlangan ko‘rinadi yoki matni ajralmadi. "
+                f"Mavzu bo‘yicha qisqa taqdimot tayyorlang."
+            )
 
-        slides = generate_slides_json(text)
-        pptx_bytes = build_pptx(slides)
-        out_name = (doc.file_name or "taqdimot").rsplit(".", 1)[0] + ".pptx"
-        await message.answer_document(BufferedInputFile(pptx_bytes, filename=out_name))
-        await status.delete()
-    except Exception as e:
-        logging.exception("Slayd yaratishda xato")
-        await status.edit_text(f"Xatolik yuz berdi: {e}")
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    # Juda uzun matnni Gemini limitiga moslab kesish
+    max_chars = 35000
+    if len(extracted_text) > max_chars:
+        extracted_text = extracted_text[:max_chars] + "\n\n[Matn qisqartirildi]"
 
-@dp.message(F.text)
-async def text_handler(message: types.Message):
-    if len(message.text.strip()) < 15:
-        await message.answer("Iltimos, slayd yasash uchun batafsilroq matn yuboring.")
-        return
-    status = await message.answer("Matn asosida slayd tayyorlanyapti...")
-    try:
-        slides = generate_slides_json(message.text)
-        pptx_bytes = build_pptx(slides)
-        await message.answer_document(BufferedInputFile(pptx_bytes, filename="taqdimot.pptx"))
-        await status.delete()
-    except Exception as e:
-        logging.exception("Slayd yaratishda xato")
-        await status.edit_text(f"Xatolik yuz berdi: {e}")
-
-async def main():
-    logging.basicConfig(level=logging.INFO)
-    Thread(target=run_web, daemon=True).start()
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    await generate_and_send_pptx(message, source_name=doc.file_name or "taqdimot", content=extracted_text)
