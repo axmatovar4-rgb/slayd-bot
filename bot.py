@@ -44,6 +44,10 @@ MODEL_NAME = "gemini-helium"
 PRICE_PER_SLIDE = 2_000
 DB_PATH = "bot_billing.db"
 
+# Majburiy obuna kanali
+CHANNEL_ID_RAW = os.environ.get("REQUIRED_CHANNEL_ID", "5690919505").strip()
+CHANNEL_URL = os.environ.get("REQUIRED_CHANNEL_URL", "https://t.me/+52y1_iiF6rU0YzAy").strip()
+
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -60,6 +64,57 @@ def health():
 def run_flask():
     port = int(os.environ.get("PORT", "10000"))
     app.run(host="0.0.0.0", port=port, use_reloader=False)
+
+
+# --- Majburiy obuna funksiyalari ---
+def _channel_chat_id() -> int | str | None:
+    if not CHANNEL_ID_RAW:
+        return None
+    cleaned = CHANNEL_ID_RAW.strip()
+    if cleaned.startswith("@"):
+        return cleaned
+    if cleaned.isdigit():
+        return int(f"-100{cleaned}")
+    if cleaned.lstrip("-").isdigit():
+        return int(cleaned)
+    return f"@{cleaned}"
+
+
+async def is_subscribed(user_id: int) -> bool:
+    chat_id = _channel_chat_id()
+    if chat_id is None:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return member.status in {"member", "administrator", "creator"}
+    except Exception as e:
+        print("SUB CHECK ERROR:", repr(e), flush=True)
+        return False
+
+
+def subscribe_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    if CHANNEL_URL:
+        rows.append([InlineKeyboardButton(text="📢 Kanalga a’zo bo‘lish", url=CHANNEL_URL)])
+    rows.append([InlineKeyboardButton(text="✅ A’zo bo‘ldim", callback_data="check_sub")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def require_subscription(event: types.Message | types.CallbackQuery) -> bool:
+    if await is_subscribed(event.from_user.id):
+        return True
+
+    text = (
+        "Botdan foydalanish uchun avval bizning yangiliklar kanalimizga a’zo bo‘ling:\n"
+        f"👉 {CHANNEL_URL}\n\n"
+        "A’zo bo‘lgach, <b>«A’zo bo‘ldim»</b> tugmasini bosing."
+    )
+    if isinstance(event, types.Message):
+        await event.answer(text, parse_mode="HTML", reply_markup=subscribe_keyboard())
+    else:
+        await event.message.answer(text, parse_mode="HTML", reply_markup=subscribe_keyboard())
+        await event.answer()
+    return False
 
 
 # --- Bazani tayyorlash ---
@@ -221,6 +276,32 @@ async def ensure_has_balance(
         )
         return False
     return True
+
+
+async def send_start_menu(user_id: int, user_obj: types.User):
+    balance, _, _, _, _ = get_user(user_id)
+    try:
+        user_link = format_user_link(user_obj)
+        await bot.send_message(
+            ADMIN_ID,
+            f"👤 Yangi /start: {user_obj.full_name} | {user_link} | ID: <code>{user_id}</code>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        print("ADMIN START REPORT ERROR:", repr(e), flush=True)
+
+    await bot.send_message(
+        user_id,
+        f"Assalomu alaykum!\n"
+        f"1 bet narxi: <b>{PRICE_PER_SLIDE:,} so‘m</b>.\n"
+        f"Karta raqami: <code>{CARD_NUMBER}</code>\n"
+        f"Sizning balansingiz: <b>{balance} bet</b>.\n\n"
+        f"1) Quyidan paketni tanlang\n"
+        f"2) Kartaga pul o‘tkazing va skrinshot yuboring\n"
+        f"3) Tasdiqlangach PDF, DOCX, XLSX, TXT, rasm yoki matn yuboring.",
+        parse_mode="HTML",
+        reply_markup=pay_keyboard(),
+    )
 
 
 # --- Gemini & PPTX qismi ---
@@ -491,32 +572,28 @@ Matn:
 # --- Komandalar va to'lov oqimi ---
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    balance, _, _, _, _ = get_user(message.from_user.id)
-    try:
-        user_link = format_user_link(message.from_user)
-        await bot.send_message(
-            ADMIN_ID,
-            f"👤 Yangi /start: {message.from_user.full_name} | {user_link} | ID: <code>{message.from_user.id}</code>",
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        print("ADMIN START REPORT ERROR:", repr(e), flush=True)
+    if not await require_subscription(message):
+        return
+    await send_start_menu(message.from_user.id, message.from_user)
 
-    await message.answer(
-        f"Assalomu alaykum!\n"
-        f"1 bet narxi: <b>{PRICE_PER_SLIDE:,} so‘m</b>.\n"
-        f"Karta raqami: <code>{CARD_NUMBER}</code>\n"
-        f"Sizning balansingiz: <b>{balance} bet</b>.\n\n"
-        f"1) Quyidan paketni tanlang\n"
-        f"2) Kartaga pul o‘tkazing va skrinshot yuboring\n"
-        f"3) Tasdiqlangach PDF, DOCX, XLSX, TXT, rasm yoki matn yuboring.",
-        parse_mode="HTML",
-        reply_markup=pay_keyboard(),
-    )
+
+@dp.callback_query(F.data == "check_sub")
+async def cb_check_sub(callback: types.CallbackQuery):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer("Hali kanalga a’zo bo‘lmagansiz!", show_alert=True)
+        return
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.answer("Obuna tasdiqlandi!")
+    await send_start_menu(callback.from_user.id, callback.from_user)
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def cb_buy(callback: types.CallbackQuery):
+    if not await require_subscription(callback):
+        return
     slides_count = int(callback.data.split(":")[1])
     amount = slides_count * PRICE_PER_SLIDE
     set_waiting_receipt(callback.from_user.id, slides_count, 1)
@@ -607,6 +684,8 @@ async def cb_reject(callback: types.CallbackQuery):
 
 @dp.message(F.photo)
 async def handle_photo(message: types.Message):
+    if not await require_subscription(message):
+        return
     user_id = message.from_user.id
     _, pending_slides, waiting_receipt, _, _ = get_user(user_id)
 
@@ -664,6 +743,8 @@ async def handle_photo(message: types.Message):
 
 @dp.message(F.document)
 async def handle_document(message: types.Message):
+    if not await require_subscription(message):
+        return
     doc = message.document
     buf = io.BytesIO()
     await bot.download(doc, destination=buf)
@@ -694,6 +775,8 @@ async def handle_document(message: types.Message):
 
 @dp.message(F.video | F.audio | F.voice | F.video_note | F.animation)
 async def handle_media(message: types.Message):
+    if not await require_subscription(message):
+        return
     media = (
         message.video
         or message.audio
@@ -722,6 +805,8 @@ async def handle_media(message: types.Message):
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
+    if not await require_subscription(message):
+        return
     if not await ensure_has_balance(message, source_name="matn.txt", content=message.text):
         return
 
