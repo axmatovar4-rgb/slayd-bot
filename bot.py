@@ -38,58 +38,202 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
+import time
+from pptx.dml.color import RGBColor
+from pptx.util import Inches, Pt
+
+
+def _call_gemini_with_retry(input_payload, retries: int = 3) -> str:
+    last_err = None
+    for attempt in range(retries):
+        try:
+            interaction = client.interactions.create(
+                model=MODEL_NAME,
+                input=input_payload,
+            )
+            return interaction.output_text or ""
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            if (
+                "503" in msg
+                or "unavailable" in msg
+                or "429" in msg
+                or "high demand" in msg
+            ) and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise last_err
+
+
 async def gemini_extract_from_image(data: bytes, mime_type: str) -> str:
     def _call():
         b64_data = base64.b64encode(data).decode("utf-8")
-        interaction = client.interactions.create(
-            model=MODEL_NAME,
-            input=[
-                {
-                    "type": "text",
-                    "text": "Ushbu rasmdagi barcha matn va asosiy ma'lumotlarni o'zbek tilida tushunarli qilib chiqarib bering.",
-                },
-                {
-                    "type": "image",
-                    "data": b64_data,
-                    "mime_type": mime_type,
-                },
-            ],
-        )
-        return interaction.output_text or ""
+        payload = [
+            {
+                "type": "text",
+                "text": "Ushbu rasmdagi barcha matn va asosiy ma'lumotlarni o'zbek tilida tushunarli qilib chiqarib bering.",
+            },
+            {
+                "type": "image",
+                "data": b64_data,
+                "mime_type": mime_type,
+            },
+        ]
+        return _call_gemini_with_retry(payload)
 
     return await asyncio.to_thread(_call)
 
 
-def extract_text_from_bytes(filename: str, data: bytes) -> str:
-    ext = Path(filename).suffix.lower()
+def _fallback_slides_from_text(source_name: str, content: str) -> list[dict]:
+    title_base = Path(source_name).stem or "Taqdimot"
+    chunks = [p.strip() for p in content.splitlines() if p.strip()]
+    if not chunks:
+        chunks = ["Ma'lumotlar qisqa ko'rinishda tayyorlandi."]
 
-    if ext == ".pdf":
-        reader = PdfReader(io.BytesIO(data))
-        pages = [(p.extract_text() or "").strip() for p in reader.pages]
-        text = "\n\n".join(p for p in pages if p)
-        return text or f"PDF fayl: {filename} (matn ajratib bo'lmadi)."
+    slides = []
+    step = 4
+    for idx in range(0, min(len(chunks), 24), step):
+        part = chunks[idx : idx + step]
+        slide_num = len(slides) + 1
+        slides.append(
+            {
+                "title": f"{title_base} — {slide_num}-qism" if slide_num > 1 else title_base,
+                "bullets": [line[:220] for line in part],
+            }
+        )
+    return slides[:7]
 
-    if ext == ".docx":
-        doc = docx.Document(io.BytesIO(data))
-        parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-        return "\n".join(parts) or f"DOCX fayl: {filename}"
 
-    if ext == ".xlsx":
-        wb = load_workbook(io.BytesIO(data), data_only=True)
-        lines = []
-        for sheet in wb.sheetnames:
-            ws = wb[sheet]
-            lines.append(f"[Sheet: {sheet}]")
-            for row in ws.iter_rows(values_only=True):
-                vals = [str(v) for v in row if v is not None]
-                if vals:
-                    lines.append(" | ".join(vals))
-        return "\n".join(lines) or f"XLSX fayl: {filename}"
+def _build_styled_pptx(source_name: str, slides_data: list[dict]) -> bytes:
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
 
-    if ext in {".txt", ".md", ".csv", ".json", ".py", ".log"}:
-        return data.decode("utf-8", errors="replace")
+    bg_color = RGBColor(0xF3, 0xF6, 0xFA)
+    navy = RGBColor(0x0F, 0x29, 0x42)
+    gold = RGBColor(0xD4, 0xA0, 0x17)
+    white = RGBColor(0xFF, 0xFF, 0xFF)
+    text_dark = RGBColor(0x1E, 0x29, 0x3B)
+    muted = RGBColor(0x64, 0x74, 0x8B)
 
-    return f"Fayl nomi: {filename}\nKengaytma: {ext or 'noma’lum'}\nHajmi: {len(data)} bayt"
+    blank_layout = prs.slide_layouts[6]
+    total = len(slides_data)
+
+    for i, item in enumerate(slides_data, start=1):
+        slide = prs.slides.add_slide(blank_layout)
+
+        # Fon
+        bg = slide.shapes.add_shape(1, Inches(0), Inches(0), prs.slide_width, prs.slide_height)
+        bg.fill.solid()
+        bg.fill.fore_color.rgb = bg_color
+        bg.line.fill.background()
+
+        # Yuqori banner
+        header = slide.shapes.add_shape(1, Inches(0), Inches(0), prs.slide_width, Inches(1.25))
+        header.fill.solid()
+        header.fill.fore_color.rgb = navy
+        header.line.fill.background()
+
+        # Tilla chiziq
+        accent = slide.shapes.add_shape(1, Inches(0), Inches(1.25), prs.slide_width, Inches(0.08))
+        accent.fill.solid()
+        accent.fill.fore_color.rgb = gold
+        accent.line.fill.background()
+
+        # Sarlavha
+        title_box = slide.shapes.add_textbox(Inches(0.6), Inches(0.22), Inches(11.8), Inches(0.85))
+        tf_title = title_box.text_frame
+        tf_title.word_wrap = True
+        p_title = tf_title.paragraphs[0]
+        p_title.text = str(item.get("title", "Sarlavha"))[:110]
+        p_title.font.name = "Calibri"
+        p_title.font.size = Pt(28)
+        p_title.font.bold = True
+        p_title.font.color.rgb = white
+
+        # Oq kartochka
+        card = slide.shapes.add_shape(1, Inches(0.6), Inches(1.65), Inches(12.133), Inches(5.15))
+        card.fill.solid()
+        card.fill.fore_color.rgb = white
+        card.line.color.rgb = RGBColor(0xE2, 0xE8, 0xF0)
+        card.line.width = Pt(1)
+
+        # Bullet matnlar
+        body_box = slide.shapes.add_textbox(Inches(1.0), Inches(1.95), Inches(11.35), Inches(4.55))
+        tf_body = body_box.text_frame
+        tf_body.word_wrap = True
+
+        bullets = [str(b).strip() for b in (item.get("bullets") or []) if str(b).strip()]
+        if not bullets:
+            bullets = ["Asosiy tezislar tayyorlanmoqda."]
+
+        for idx, b in enumerate(bullets[:5]):
+            p = tf_body.paragraphs[0] if idx == 0 else tf_body.add_paragraph()
+            p.text = f"•  {b[:260]}"
+            p.space_after = Pt(14)
+            p.font.name = "Calibri"
+            p.font.size = Pt(20)
+            p.font.color.rgb = text_dark
+
+        # Footer (manba va slayd raqami)
+        footer_box = slide.shapes.add_textbox(Inches(0.6), Inches(6.95), Inches(12.133), Inches(0.4))
+        tf_foot = footer_box.text_frame
+        p_foot = tf_foot.paragraphs[0]
+        p_foot.text = f"{Path(source_name).name}   |   {i} / {total}"
+        p_foot.font.name = "Calibri"
+        p_foot.font.size = Pt(12)
+        p_foot.font.color.rgb = muted
+
+    out_buf = io.BytesIO()
+    prs.save(out_buf)
+    out_buf.seek(0)
+    return out_buf.read()
+
+
+async def generate_and_send_pptx(message: types.Message, source_name: str, content: str):
+    trimmed = content[:18000]
+    prompt = f"""
+Quyidagi ma'lumotlar asosida o'zbek tilida 5-7 ta slayddan iborat ixcham va aniq PowerPoint taqdimoti rejasini tuzing.
+Javobni FAQAT quyidagi JSON formatida qaytaring, boshqa hech qanday matn yoki ``` belgilarini yozmang:
+[
+  {{"title": "Slayd sarlavhasi", "bullets": ["1-punkt", "2-punkt", "3-punkt"]}}
+]
+
+Manba: {source_name}
+Matn:
+{trimmed}
+"""
+
+    slides_data = None
+    try:
+        raw_text = await asyncio.to_thread(_call_gemini_with_retry, prompt)
+        clean_json = (
+            raw_text.strip()
+            .removeprefix("```json")
+            .removeprefix("```")
+            .removesuffix("```")
+            .strip()
+        )
+        parsed = json.loads(clean_json)
+        if isinstance(parsed, list) and parsed:
+            slides_data = parsed
+    except Exception as e:
+        err_msg = str(e).lower()
+        if "503" in err_msg or "unavailable" in err_msg or "429" in err_msg:
+            await message.answer(
+                "Gemini modeli hozir vaqtincha band (503). Xato matnisiz, matn asosida "
+                "tayyor dizayndagi taqdimot yuboryapman."
+            )
+        slides_data = _fallback_slides_from_text(source_name, trimmed)
+
+    pptx_bytes = _build_styled_pptx(source_name, slides_data)
+    out_filename = f"{Path(source_name).stem or 'taqdimot'}.pptx"
+    await message.answer_document(
+        BufferedInputFile(pptx_bytes, filename=out_filename),
+        caption=f"Tayyor! «{source_name}» asosida dizaynli taqdimot yaratildi.",
+    )
 
 
 async def generate_and_send_pptx(message: types.Message, source_name: str, content: str):
