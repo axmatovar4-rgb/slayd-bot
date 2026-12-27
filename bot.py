@@ -217,10 +217,13 @@ async def handle_media(message: types.Message):
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
+    print("TEXT RECEIVED:", message.text, flush=True)
     await message.answer("Matn qabul qilindi, taqdimot tayyorlayapman...")
-    await generate_and_send_pptx(message, source_name="matn.txt", content=message.text)
-
-
+    try:
+        await generate_and_send_pptx(message, source_name="matn.txt", content=message.text)
+    except Exception as e:
+        print("PPTX ERROR:", repr(e), flush=True)
+        await message.answer(f"Xatolik: {e}")
 async def main():
     threading.Thread(target=run_flask, daemon=True).start()
     await dp.start_polling(bot)
