@@ -283,7 +283,10 @@ async def handle_document(message: types.Message):
     data = buf.getvalue()
     name = doc.file_name or "fayl"
 
-    await message.answer("Fayl qabul qilindi, taqdimot tayyorlayapman...")
+    await message.answer(
+        "Fayl qabul qilindi, taqdimot tayyorlayapman...\n"
+        "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
+    )
     ext = Path(name).suffix.lower()
     if ext in {".png", ".jpg", ".jpeg", ".webp"}:
         mime = doc.mime_type or "image/jpeg"
@@ -301,7 +304,10 @@ async def handle_photo(message: types.Message):
     await bot.download(photo, destination=buf)
     data = buf.getvalue()
 
-    await message.answer("Rasm qabul qilindi, matnini o‘qib taqdimot tayyorlayapman...")
+    await message.answer(
+        "Rasm qabul qilindi, matnini o‘qib taqdimot tayyorlayapman...\n"
+        "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
+    )
     text = await gemini_extract_from_image(data, "image/jpeg")
     await generate_and_send_pptx(message, source_name="rasm.jpg", content=text)
 
@@ -318,14 +324,20 @@ async def handle_media(message: types.Message):
     name = getattr(media, "file_name", None) or f"{message.content_type}.bin"
     size = getattr(media, "file_size", 0) or 0
     info = f"Fayl turi: {message.content_type}\nNomi: {name}\nHajmi: {size} bayt"
-    await message.answer("Media qabul qilindi, taqdimot tayyorlayapman...")
+    await message.answer(
+        "Media qabul qilindi, taqdimot tayyorlayapman...\n"
+        "Jarayon 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
+    )
     await generate_and_send_pptx(message, source_name=name, content=info)
 
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
     print("TEXT RECEIVED:", message.text, flush=True)
-    await message.answer("Matn qabul qilindi, taqdimot tayyorlayapman...")
+    await message.answer(
+        "Matn qabul qilindi, taqdimot tayyorlayapman...\n"
+        "Jarayon hajm va server yuklamasiga qarab 6–10 daqiqagacha cho‘zilishi mumkin, iltimos kuting."
+    )
     try:
         await generate_and_send_pptx(message, source_name="matn.txt", content=message.text)
     except Exception as e:
