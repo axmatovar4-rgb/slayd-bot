@@ -27,6 +27,8 @@ bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+MODEL_NAME = "gemini-3.5-flash-lite"
+
 # 2. Render uxlab qolmasligi uchun Flask server
 app = Flask(__name__)
 
@@ -107,7 +109,7 @@ def extract_text_from_bytes(filename: str, data: bytes) -> str:
 async def gemini_extract_from_image(data: bytes, mime_type: str) -> str:
     def _call():
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=[
                 genai_types.Part.from_bytes(data=data, mime_type=mime_type),
                 "Ushbu rasmdagi barcha matn va asosiy ma'lumotlarni o'zbek tilida tushunarli qilib chiqarib bering."
@@ -134,17 +136,22 @@ Matn:
 
     def _call_gemini():
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=prompt,
         )
         return response.text or "[]"
 
     try:
         raw_text = await asyncio.to_thread(_call_gemini)
-        clean_json = raw_text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        clean_json = (
+            raw_text.strip()
+            .removeprefix("```json")
+            .removeprefix("```")
+            .removesuffix("```")
+            .strip()
+        )
         slides_data = json.loads(clean_json)
     except Exception:
-        # Agar JSON parse bo'lmasa, oddiy bitta slaydga joylaymiz
         slides_data = [
             {
                 "title": Path(source_name).stem or "Taqdimot",
@@ -152,7 +159,6 @@ Matn:
             }
         ]
 
-    # PowerPoint faylini yaratish
     prs = Presentation()
     for item in slides_data:
         slide_layout = prs.slide_layouts[1]
