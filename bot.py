@@ -162,6 +162,22 @@ def admin_approve_keyboard(user_id: int, slides_count: int) -> InlineKeyboardMar
     )
 
 
+async def ensure_has_balance(message: types.Message) -> bool:
+    balance, _, _ = get_user(message.from_user.id)
+    if balance <= 0:
+        await message.answer(
+            f"Taqdimot yasash uchun avval to‘lov qiling.\n"
+            f"Narx: <b>1 bet = {PRICE_PER_SLIDE:,} so‘m</b>.\n"
+            f"Karta: <code>{CARD_NUMBER}</code>\n\n"
+            f"Quyidan paketni tanlang, pul o‘tkazing va to‘lov skrinshotini yuboring. "
+            f"To‘lov tasdiqlangach slayd yasash boshlanadi:",
+            parse_mode="HTML",
+            reply_markup=pay_keyboard(),
+        )
+        return False
+    return True
+
+
 # --- Gemini & PPTX qismi ---
 def _call_gemini_with_retry(input_payload, retries: int = 3) -> str:
     last_err = None
@@ -344,14 +360,7 @@ async def generate_and_send_pptx(message: types.Message, source_name: str, conte
     user_id = message.from_user.id
     balance, _, _ = get_user(user_id)
     if balance <= 0:
-        await message.answer(
-            f"Balansingizda betlar yo‘q.\n"
-            f"Narx: <b>1 bet = {PRICE_PER_SLIDE:,} so‘m</b>.\n"
-            f"Karta: <code>{CARD_NUMBER}</code>\n\n"
-            f"Kerakli paketni tanlang, pul o‘tkazing va skrinshot yuboring:",
-            parse_mode="HTML",
-            reply_markup=pay_keyboard(),
-        )
+        await ensure_has_balance(message)
         return
 
     max_slides = min(balance, 20)
@@ -392,7 +401,7 @@ Matn:
 
     used_slides = len(slides_data)
     if not deduct_slides_balance(user_id, used_slides):
-        await message.answer("Balans yetarli emas.", reply_markup=pay_keyboard())
+        await ensure_has_balance(message)
         return
 
     pptx_bytes = _build_styled_pptx(source_name, slides_data)
@@ -413,6 +422,16 @@ Matn:
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     balance, _, _ = get_user(message.from_user.id)
+    try:
+        username = f"@{message.from_user.username}" if message.from_user.username else "yo‘q"
+        await bot.send_message(
+            ADMIN_ID,
+            f"👤 Yangi /start: {message.from_user.full_name} ({username}) | ID: <code>{message.from_user.id}</code>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
     await message.answer(
         f"Assalomu alaykum!\n"
         f"1 bet narxi: <b>{PRICE_PER_SLIDE:,} so‘m</b>.\n"
@@ -518,13 +537,7 @@ async def handle_photo(message: types.Message):
         )
         return
 
-    if balance <= 0:
-        await message.answer(
-            f"Taqdimot yasash uchun avval balansni to‘ldiring (1 bet = {PRICE_PER_SLIDE:,} so‘m).\n"
-            f"Karta: <code>{CARD_NUMBER}</code>",
-            parse_mode="HTML",
-            reply_markup=pay_keyboard(),
-        )
+    if not await ensure_has_balance(message):
         return
 
     photo = message.photo[-1]
@@ -542,6 +555,9 @@ async def handle_photo(message: types.Message):
 
 @dp.message(F.document)
 async def handle_document(message: types.Message):
+    if not await ensure_has_balance(message):
+        return
+
     doc = message.document
     buf = io.BytesIO()
     await bot.download(doc, destination=buf)
@@ -564,6 +580,9 @@ async def handle_document(message: types.Message):
 
 @dp.message(F.video | F.audio | F.voice | F.video_note | F.animation)
 async def handle_media(message: types.Message):
+    if not await ensure_has_balance(message):
+        return
+
     media = (
         message.video
         or message.audio
@@ -583,6 +602,9 @@ async def handle_media(message: types.Message):
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
+    if not await ensure_has_balance(message):
+        return
+
     print("TEXT RECEIVED:", message.text, flush=True)
     await message.answer(
         "Matn qabul qilindi, taqdimot tayyorlayapman...\n"
